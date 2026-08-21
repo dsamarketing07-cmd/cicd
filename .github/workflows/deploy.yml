@@ -1,0 +1,177 @@
+name: Windows Server CI-CD
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+
+  build-deploy:
+    runs-on: self-hosted
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # =========================
+      # BUILD
+      # =========================
+      - name: Restore
+        shell: powershell
+        run: |
+          dotnet restore
+
+      - name: Build
+        shell: powershell
+        run: |
+          dotnet build --configuration Release --no-restore
+
+      - name: Publish
+        shell: powershell
+        run: |
+          if (Test-Path publish) {
+              Remove-Item publish -Recurse -Force
+          }
+
+          dotnet publish `
+            --configuration Release `
+            --no-build `
+            --output publish
+
+      # =========================
+      # BACKUP
+      # =========================
+      - name: Backup Existing Application
+        shell: powershell
+        run: |
+
+          $appPath = "C:\inetpub\wwwroot\cicd"
+          $backupRoot = "C:\inetpub\wwwroot\Backup"
+
+          $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+          $backupPath = Join-Path $backupRoot $timestamp
+
+          New-Item `
+            -ItemType Directory `
+            -Path $backupPath `
+            -Force | Out-Null
+
+          if (Test-Path $appPath) {
+
+              Write-Host "Creating backup..."
+
+              Copy-Item `
+                "$appPath\*" `
+                $backupPath `
+                -Recurse `
+                -Force
+
+              Write-Host "Backup created: $backupPath"
+
+          } else {
+
+              Write-Host "Application directory does not exist."
+          }
+
+      # =========================
+      # UPLOAD BACKUP ARTIFACT
+      # =========================
+      - name: Create Backup ZIP
+        shell: powershell
+        run: |
+
+          $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+          Compress-Archive `
+            -Path "C:\inetpub\wwwroot\Backup\*" `
+            -DestinationPath "backup-$timestamp.zip" `
+            -Force
+
+      - name: Upload Backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-backup
+          path: backup-*.zip
+          retention-days: 30
+
+      # =========================
+      # STOP IIS
+      # =========================
+      - name: Stop IIS Application
+        shell: powershell
+        run: |
+
+          Import-Module WebAdministration
+
+          Stop-Website -Name "cicd"
+
+      # =========================
+      # DEPLOY
+      # =========================
+      - name: Deploy Application
+        shell: powershell
+        run: |
+
+          $appPath = "C:\inetpub\wwwroot\cicd"
+
+          if (Test-Path $appPath) {
+
+              Remove-Item `
+                "$appPath\*" `
+                -Recurse `
+                -Force
+          }
+
+          Copy-Item `
+            "publish\*" `
+            $appPath `
+            -Recurse `
+            -Force
+
+      # =========================
+      # START IIS
+      # =========================
+      - name: Start IIS Application
+        shell: powershell
+        run: |
+
+          Import-Module WebAdministration
+
+          Start-Website -Name "MyApp"
+
+      # =========================
+      # CREATE RELEASE PACKAGE
+      # =========================
+      - name: Create Release ZIP
+        shell: powershell
+        run: |
+
+          Compress-Archive `
+            -Path "publish\*" `
+            -DestinationPath "release.zip" `
+            -Force
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-release
+          path: release.zip
+          retention-days: 30
+
+      # =========================
+      # GITHUB RELEASE
+      # =========================
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Release v${{ github.run_number }}
+          generate_release_notes: true
+          files: release.zip
